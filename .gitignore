@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+.raycast/
+*.log
+.DS_Store
