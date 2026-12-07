@@ -2,7 +2,7 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "paymos",
   "title": "Paymos",
-  "description": "Create and inspect Paymos crypto payment invoices and verify HMAC-SHA256 webhooks.",
+  "description": "Create and inspect crypto invoices with a Paymos account and API key, or verify webhook signatures offline.",
   "icon": "command-icon.png",
   "author": "paymos",
   "categories": [
@@ -30,18 +30,21 @@
     {
       "name": "create-invoice",
       "title": "Create Invoice",
+      "subtitle": "Paymos",
       "description": "Create a hosted Paymos crypto payment invoice and copy its checkout URL",
       "mode": "view"
     },
     {
       "name": "list-invoices",
       "title": "List Invoices",
+      "subtitle": "Paymos",
       "description": "Inspect recent Paymos invoices, copy checkout URLs, and cancel pending invoices",
       "mode": "view"
     },
     {
       "name": "verify-webhook",
       "title": "Verify Webhook Signature",
+      "subtitle": "Paymos",
       "description": "Verify or sign canonical Paymos X-Webhook-Signature HMAC-SHA256 headers offline",
       "mode": "view"
     }
@@ -81,7 +84,8 @@
     }
   ],
   "dependencies": {
-    "@raycast/api": "^2.15.1"
+    "@raycast/api": "^2.15.1",
+    "@raycast/utils": "^2.3.3"
   },
   "devDependencies": {
     "@raycast/eslint-config": "^2.2.0",

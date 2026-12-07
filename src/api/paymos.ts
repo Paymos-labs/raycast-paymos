@@ -240,7 +240,12 @@ export interface VerifyWebhookSignatureInput {
 }
 
 export type WebhookVerificationFailureReason =
-  "empty_secret" | "invalid_tolerance" | "malformed_header" | "timestamp_skew" | "signature_mismatch";
+  | "empty_secret"
+  | "invalid_tolerance"
+  | "invalid_timestamp"
+  | "malformed_header"
+  | "timestamp_skew"
+  | "signature_mismatch";
 
 export type WebhookVerificationResult =
   | {
@@ -422,7 +427,8 @@ export function parseWebhookSignatureHeader(header: string): ParsedWebhookHeader
     if (separator < 1) continue;
     const key = rawPart.slice(0, separator).trim();
     const value = rawPart.slice(separator + 1).trim();
-    if (key === "t" && /^\d+$/.test(value)) {
+    if (key === "t") {
+      if (!/^\d+$/.test(value)) return null;
       timestamp = Number(value);
       timestampCount += 1;
     } else if (key === "v1" && value !== "") {
@@ -453,6 +459,13 @@ export function verifyWebhookSignature(input: VerifyWebhookSignatureInput): Webh
       valid: false,
       reason: "invalid_tolerance",
       message: "Replay tolerance must be a non-negative integer number of seconds.",
+    };
+  }
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
+    return {
+      valid: false,
+      reason: "invalid_timestamp",
+      message: "Reference Unix timestamp must be a non-negative integer.",
     };
   }
 
@@ -532,6 +545,25 @@ export function generateExternalOrderId(nowMs = Date.now()): string {
   return `raycast-${Math.floor(nowMs / 1000)}-${suffix}`;
 }
 
+export const MAX_UNIX_TIMESTAMP_SECONDS = 253_402_300_799; // 9999-12-31T23:59:59Z
+
+export function formatUnixTimestampIso(timestampSeconds: number): string | null {
+  if (!Number.isFinite(timestampSeconds) || timestampSeconds < 0 || timestampSeconds > MAX_UNIX_TIMESTAMP_SECONDS) {
+    return null;
+  }
+  const date = new Date(timestampSeconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+export function formatUnixTimestamp(timestampSeconds: number): string {
+  const iso = formatUnixTimestampIso(timestampSeconds);
+  return iso ? `${timestampSeconds} (${iso})` : String(timestampSeconds);
+}
+
+export interface RequestCallOptions {
+  signal?: AbortSignal;
+}
+
 export class PaymosClient {
   private readonly apiKey: string;
   private readonly apiSecret: string;
@@ -569,14 +601,23 @@ export class PaymosClient {
     this.clock = options.clock ?? Date.now;
   }
 
-  async request<T>(method: string, path: string, options?: { body?: unknown; query?: string }): Promise<T> {
+  async request<T>(
+    method: string,
+    path: string,
+    options?: { body?: unknown; query?: string; signal?: AbortSignal },
+  ): Promise<T> {
     const upperMethod = method.toUpperCase();
     const query = options?.query ?? "";
     const bodyText = options?.body === undefined ? "" : JSON.stringify(options.body);
+    const externalSignal = options?.signal;
     const url = `${this.baseUrl}${path}${query}`;
     let attempt = 0;
 
     while (true) {
+      if (externalSignal?.aborted) {
+        throw createAbortError(externalSignal);
+      }
+
       const timestamp = Math.floor(this.clock() / 1000).toString();
       const signed = signRequest({
         apiKey: this.apiKey,
@@ -600,6 +641,8 @@ export class PaymosClient {
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const onExternalAbort = () => controller.abort(externalSignal?.reason);
+      externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
       let retryDelayMs: number | undefined;
 
       try {
@@ -613,9 +656,14 @@ export class PaymosClient {
         }
 
         const response = await this.fetchImpl(url, init);
+        if (externalSignal?.aborted) {
+          await response.body?.cancel().catch(() => undefined);
+          throw createAbortError(externalSignal);
+        }
+
         if (shouldRetry(upperMethod, response.status) && attempt < this.maxRetries) {
           const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-          await response.body?.cancel();
+          await response.body?.cancel().catch(() => undefined);
           attempt += 1;
           retryDelayMs = Math.max(backoffMs(this.baseDelayMs, attempt), retryAfter ?? 0);
         } else {
@@ -623,6 +671,9 @@ export class PaymosClient {
           try {
             responseText = await response.text();
           } catch (error) {
+            if (externalSignal?.aborted) {
+              throw createAbortError(externalSignal);
+            }
             throw new PaymosError(`Paymos request failed while reading response: ${formatError(error)}`, {
               cause: error,
             });
@@ -643,6 +694,9 @@ export class PaymosClient {
           }
         }
       } catch (error) {
+        if (externalSignal?.aborted) {
+          throw createAbortError(externalSignal);
+        }
         if (error instanceof PaymosError) throw error;
         if (attempt >= this.maxRetries || !isIdempotentMethod(upperMethod)) {
           throw new PaymosError(`Paymos request failed: ${formatError(error)}`, { cause: error });
@@ -651,10 +705,11 @@ export class PaymosClient {
         retryDelayMs = backoffMs(this.baseDelayMs, attempt);
       } finally {
         clearTimeout(timeout);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
       }
 
       if (retryDelayMs !== undefined && retryDelayMs > 0) {
-        await sleep(retryDelayMs);
+        await sleep(retryDelayMs, externalSignal);
       }
     }
   }
@@ -698,12 +753,12 @@ export class PaymosClient {
     return this.request<Invoice>("POST", "/v1/invoices", { body: payload });
   }
 
-  getInvoice(invoiceId: string): Promise<Invoice> {
+  getInvoice(invoiceId: string, options?: RequestCallOptions): Promise<Invoice> {
     const id = requireNonEmpty(invoiceId, "invoice_id");
-    return this.request<Invoice>("GET", `/v1/invoices/${encodePathSegment(id)}`);
+    return this.request<Invoice>("GET", `/v1/invoices/${encodePathSegment(id)}`, { signal: options?.signal });
   }
 
-  listInvoices(params: ListInvoicesParams = {}): Promise<InvoiceListPage> {
+  listInvoices(params: ListInvoicesParams = {}, options?: RequestCallOptions): Promise<InvoiceListPage> {
     const query = buildQuery({
       project_id: params.project_id?.trim() || undefined,
       limit: params.limit,
@@ -713,7 +768,7 @@ export class PaymosClient {
       created_from: params.created_from,
       created_to: params.created_to,
     });
-    return this.request<InvoiceListPage>("GET", "/v1/invoices", { query });
+    return this.request<InvoiceListPage>("GET", "/v1/invoices", { query, signal: options?.signal });
   }
 
   cancelInvoice(invoiceId: string, reason = "Cancelled from Raycast"): Promise<Invoice> {
@@ -729,10 +784,6 @@ export class PaymosClient {
 
   getBalances(): Promise<Balance[]> {
     return this.request<Balance[]>("GET", "/v1/balances");
-  }
-
-  getServerTime(): Promise<{ server_time: number }> {
-    return this.request<{ server_time: number }>("GET", "/v1/time");
   }
 }
 
@@ -797,8 +848,31 @@ function buildApiError(status: number, rawBody: string): PaymosApiError {
   return new PaymosApiError(status, `Paymos API returned HTTP ${status}.`);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function formatError(error: unknown): string {

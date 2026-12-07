@@ -12,33 +12,33 @@ import {
   showToast,
   useNavigation,
 } from "@raycast/api";
+import { FormValidation, showFailureToast, useForm } from "@raycast/utils";
 import { useState } from "react";
 import {
   DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
   buildWebhookSignatureHeader,
+  formatUnixTimestamp,
+  formatUnixTimestampIso,
   verifyWebhookSignature,
   type WebhookVerificationResult,
 } from "./api/paymos";
 
-interface ExtensionPreferences {
-  apiKey?: string;
-  apiSecret?: string;
-  projectId?: string;
-  webhookSecret?: string;
-}
-
 type WebhookToolMode = "verify" | "sign";
 
 interface WebhookFormValues {
-  mode: WebhookToolMode;
   secret: string;
-  secondarySecret?: string;
-  signatureHeader?: string;
-  timestamp?: string;
-  toleranceSeconds?: string;
-  nowSeconds?: string;
+  secondarySecret: string;
+  signatureHeader: string;
+  timestamp: string;
+  toleranceSeconds: string;
+  nowSeconds: string;
   rawBody: string;
+}
+
+function formatTimestampMarkdown(timestampSeconds: number): string {
+  const iso = formatUnixTimestampIso(timestampSeconds);
+  return iso ? `\`${timestampSeconds}\` (${iso})` : `\`${timestampSeconds}\``;
 }
 
 function tryFormatEventPreview(rawBody: string): {
@@ -46,15 +46,16 @@ function tryFormatEventPreview(rawBody: string): {
   prettyJson?: string;
 } {
   try {
-    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(rawBody);
     const summaryLines: string[] = [];
-    if (typeof parsed.event_id === "string") summaryLines.push(`- **Event ID:** \`${parsed.event_id}\``);
-    if (typeof parsed.event_type === "string") summaryLines.push(`- **Event Type:** \`${parsed.event_type}\``);
-    if (typeof parsed.version === "number") summaryLines.push(`- **Schema Version:** \`${parsed.version}\``);
-    if (typeof parsed.occurred_at === "number") {
-      summaryLines.push(
-        `- **Occurred At:** \`${parsed.occurred_at}\` (${new Date(parsed.occurred_at * 1000).toISOString()})`,
-      );
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.event_id === "string") summaryLines.push(`- **Event ID:** \`${record.event_id}\``);
+      if (typeof record.event_type === "string") summaryLines.push(`- **Event Type:** \`${record.event_type}\``);
+      if (typeof record.version === "number") summaryLines.push(`- **Schema Version:** \`${record.version}\``);
+      if (typeof record.occurred_at === "number") {
+        summaryLines.push(`- **Occurred At:** ${formatTimestampMarkdown(record.occurred_at)}`);
+      }
     }
     return { summaryLines, prettyJson: JSON.stringify(parsed, null, 2) };
   } catch {
@@ -85,16 +86,13 @@ function VerifyResultDetail({
       "",
       `- **Header:** \`${PAYMOS_WEBHOOK_SIGNATURE_HEADER}\``,
       `- **Matched Signature:** \`v1[${result.matchedIndex + 1}/${result.signatureCount}]\` (\`${result.matchedSignature}\`)`,
-      `- **Timestamp:** \`${result.timestamp}\` (${new Date(result.timestamp * 1000).toISOString()})`,
+      `- **Timestamp:** ${formatTimestampMarkdown(result.timestamp)}`,
       `- **Clock Skew:** \`${result.skewSeconds}s\` (within \`${toleranceSeconds}s\` replay window)`,
     );
   } else {
     lines.push("# Signature Invalid", "", `**Reason:** \`${result.reason}\``, "", result.message);
     if (result.timestamp !== undefined) {
-      lines.push(
-        "",
-        `- **Header Timestamp:** \`${result.timestamp}\` (${new Date(result.timestamp * 1000).toISOString()})`,
-      );
+      lines.push("", `- **Header Timestamp:** ${formatTimestampMarkdown(result.timestamp)}`);
     }
     if (result.skewSeconds !== undefined) {
       lines.push(`- **Clock Skew:** \`${result.skewSeconds}s\` (replay window: \`${toleranceSeconds}s\`)`);
@@ -188,10 +186,7 @@ function SignedHeaderDetail({
             {isDualRotation && <Detail.Metadata.TagList.Item text="Dual v1 Rotation" color={Color.Blue} />}
           </Detail.Metadata.TagList>
           <Detail.Metadata.Label title="Header Name" text={PAYMOS_WEBHOOK_SIGNATURE_HEADER} />
-          <Detail.Metadata.Label
-            title="Timestamp"
-            text={`${timestamp} (${new Date(timestamp * 1000).toISOString()})`}
-          />
+          <Detail.Metadata.Label title="Timestamp" text={formatUnixTimestamp(timestamp)} />
           <Detail.Metadata.Label title="Payload Bytes" text={`${Buffer.byteLength(rawBody, "utf8")} bytes`} />
         </Detail.Metadata>
       }
@@ -211,157 +206,135 @@ function SignedHeaderDetail({
 }
 
 export default function VerifyWebhookCommand() {
-  const preferences = getPreferenceValues<ExtensionPreferences>();
+  const preferences = getPreferenceValues<Preferences>();
   const { push } = useNavigation();
-
   const [mode, setMode] = useState<WebhookToolMode>("verify");
-  const [secretError, setSecretError] = useState<string | undefined>();
-  const [headerError, setHeaderError] = useState<string | undefined>();
-  const [bodyError, setBodyError] = useState<string | undefined>();
-  const [toleranceError, setToleranceError] = useState<string | undefined>();
-  const [timestampError, setTimestampError] = useState<string | undefined>();
 
-  async function handleSubmit(values: WebhookFormValues) {
-    const secret = values.secret.trim();
-    const rawBody = values.rawBody;
+  const { handleSubmit, itemProps, setValidationError } = useForm<WebhookFormValues>({
+    initialValues: {
+      secret: preferences.webhookSecret ?? "",
+      secondarySecret: "",
+      signatureHeader: "",
+      timestamp: "",
+      toleranceSeconds: String(DEFAULT_WEBHOOK_TOLERANCE_SECONDS),
+      nowSeconds: "",
+      rawBody: "",
+    },
+    validation:
+      mode === "verify"
+        ? {
+            secret: (value) => (!value?.trim() ? "Webhook signing secret is required (whsec_...)" : undefined),
+            signatureHeader: (value) =>
+              !value?.trim() ? `Paste the ${PAYMOS_WEBHOOK_SIGNATURE_HEADER} header value` : undefined,
+            toleranceSeconds: (value) => {
+              const tolText = value?.trim() || String(DEFAULT_WEBHOOK_TOLERANCE_SECONDS);
+              const parsed = Number(tolText);
+              if (!/^\d+$/.test(tolText) || !Number.isSafeInteger(parsed) || parsed < 0) {
+                return "Replay window must be a non-negative integer (seconds)";
+              }
+            },
+            nowSeconds: (value) => {
+              const nowText = value?.trim() ?? "";
+              if (nowText === "") return undefined;
+              const parsed = Number(nowText);
+              if (!/^\d+$/.test(nowText) || !Number.isSafeInteger(parsed) || parsed <= 0) {
+                return "Reference Unix time must be a positive integer";
+              }
+            },
+            rawBody: FormValidation.Required,
+          }
+        : {
+            secret: (value) => (!value?.trim() ? "Webhook signing secret is required (whsec_...)" : undefined),
+            timestamp: (value) => {
+              const tsText = value?.trim() ?? "";
+              if (tsText === "") return undefined;
+              const parsed = Number(tsText);
+              if (!/^\d+$/.test(tsText) || !Number.isSafeInteger(parsed) || parsed <= 0) {
+                return "Unix timestamp must be a positive integer";
+              }
+            },
+            rawBody: FormValidation.Required,
+          },
+    async onSubmit(values) {
+      if (mode === "verify") {
+        try {
+          const secret = (values.secret ?? "").trim();
+          const rawBody = values.rawBody ?? "";
+          const header = (values.signatureHeader ?? "").trim();
+          const tolText = (values.toleranceSeconds ?? "").trim() || String(DEFAULT_WEBHOOK_TOLERANCE_SECONDS);
+          const parsedTolerance = Number(tolText);
+          const nowText = (values.nowSeconds ?? "").trim();
+          const nowSeconds = nowText !== "" ? Number(nowText) : Math.floor(Date.now() / 1000);
 
-    let hasError = false;
-    if (secret === "") {
-      setSecretError("Webhook signing secret is required (whsec_...)");
-      hasError = true;
-    } else {
-      setSecretError(undefined);
-    }
+          const result = verifyWebhookSignature({
+            secret,
+            signatureHeader: header,
+            rawBody,
+            nowSeconds,
+            toleranceSeconds: parsedTolerance,
+          });
 
-    if (rawBody === "") {
-      setBodyError("Paste the exact raw HTTP request body bytes");
-      hasError = true;
-    } else {
-      setBodyError(undefined);
-    }
+          await showToast({
+            style: result.valid ? Toast.Style.Success : Toast.Style.Failure,
+            title: result.valid ? "Webhook signature valid" : "Webhook signature invalid",
+            message: result.valid ? `Matched v1[${result.matchedIndex + 1}/${result.signatureCount}]` : result.reason,
+          });
 
-    if (values.mode === "verify") {
-      const header = values.signatureHeader?.trim() ?? "";
-      if (!header) {
-        setHeaderError(`Paste the ${PAYMOS_WEBHOOK_SIGNATURE_HEADER} header value`);
-        hasError = true;
-      } else {
-        setHeaderError(undefined);
+          push(
+            <VerifyResultDetail
+              result={result}
+              signatureHeader={header}
+              rawBody={rawBody}
+              toleranceSeconds={parsedTolerance}
+            />,
+          );
+        } catch (error) {
+          await showFailureToast(error, { title: "Failed to verify webhook signature" });
+        }
+        return;
       }
-
-      const tolText = values.toleranceSeconds?.trim() || String(DEFAULT_WEBHOOK_TOLERANCE_SECONDS);
-      const parsedTolerance = Number(tolText);
-      if (!/^\d+$/.test(tolText) || !Number.isSafeInteger(parsedTolerance) || parsedTolerance < 0) {
-        setToleranceError("Replay window must be a non-negative integer (seconds)");
-        hasError = true;
-      } else {
-        setToleranceError(undefined);
-      }
-
-      const nowText = values.nowSeconds?.trim() ?? "";
-      const parsedNow = nowText !== "" ? Number(nowText) : undefined;
-      if (
-        nowText !== "" &&
-        (!/^\d+$/.test(nowText) || parsedNow === undefined || !Number.isSafeInteger(parsedNow) || parsedNow <= 0)
-      ) {
-        setTimestampError("Reference Unix time must be a positive integer");
-        hasError = true;
-      } else {
-        setTimestampError(undefined);
-      }
-
-      if (hasError) return;
-
-      const nowSeconds = parsedNow ?? Math.floor(Date.now() / 1000);
 
       try {
-        const result = verifyWebhookSignature({
+        const secret = (values.secret ?? "").trim();
+        const rawBody = values.rawBody ?? "";
+        const tsText = (values.timestamp ?? "").trim();
+        const timestamp = tsText !== "" ? Number(tsText) : Math.floor(Date.now() / 1000);
+        const secondarySecret = (values.secondarySecret ?? "").trim() || undefined;
+
+        const headerValue = buildWebhookSignatureHeader({
           secret,
-          signatureHeader: header,
+          timestamp,
           rawBody,
-          nowSeconds,
-          toleranceSeconds: parsedTolerance,
+          secondarySecret,
         });
 
+        await Clipboard.copy(headerValue);
         await showToast({
-          style: result.valid ? Toast.Style.Success : Toast.Style.Failure,
-          title: result.valid ? "Webhook signature valid" : "Webhook signature invalid",
-          message: result.valid ? `Matched v1[${result.matchedIndex + 1}/${result.signatureCount}]` : result.reason,
+          style: Toast.Style.Success,
+          title: "Signed webhook header copied",
+          message: `${PAYMOS_WEBHOOK_SIGNATURE_HEADER} copied to clipboard`,
         });
 
         push(
-          <VerifyResultDetail
-            result={result}
-            signatureHeader={header}
+          <SignedHeaderDetail
+            headerValue={headerValue}
+            timestamp={timestamp}
             rawBody={rawBody}
-            toleranceSeconds={parsedTolerance}
+            isDualRotation={Boolean(secondarySecret)}
           />,
         );
       } catch (error) {
-        await showToast({
-          style: Toast.Style.Failure,
-          title: "Failed to verify webhook signature",
-          message: error instanceof Error ? error.message : String(error),
-        });
+        await showFailureToast(error, { title: "Failed to sign webhook payload" });
       }
-      return;
-    }
+    },
+  });
 
-    // Sign mode
-    const tsText = values.timestamp?.trim() ?? "";
-    const parsedTimestamp = tsText !== "" ? Number(tsText) : undefined;
-    if (
-      tsText !== "" &&
-      (!/^\d+$/.test(tsText) ||
-        parsedTimestamp === undefined ||
-        !Number.isSafeInteger(parsedTimestamp) ||
-        parsedTimestamp <= 0)
-    ) {
-      setTimestampError("Unix timestamp must be a positive integer");
-      hasError = true;
-    } else {
-      setTimestampError(undefined);
-    }
-
-    if (hasError) return;
-
-    const timestamp = parsedTimestamp ?? Math.floor(Date.now() / 1000);
-    const secondarySecret = values.secondarySecret?.trim() || undefined;
-
-    try {
-      if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
-        throw new RangeError("Unix timestamp must be a positive safe integer.");
-      }
-
-      const headerValue = buildWebhookSignatureHeader({
-        secret,
-        timestamp,
-        rawBody,
-        secondarySecret,
-      });
-
-      await Clipboard.copy(headerValue);
-      await showToast({
-        style: Toast.Style.Success,
-        title: "Signed webhook header copied",
-        message: `${PAYMOS_WEBHOOK_SIGNATURE_HEADER} copied to clipboard`,
-      });
-
-      push(
-        <SignedHeaderDetail
-          headerValue={headerValue}
-          timestamp={timestamp}
-          rawBody={rawBody}
-          isDualRotation={Boolean(secondarySecret)}
-        />,
-      );
-    } catch (error) {
-      await showToast({
-        style: Toast.Style.Failure,
-        title: "Failed to sign webhook payload",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
+  function handleModeChange(nextValue: string) {
+    setMode(nextValue as WebhookToolMode);
+    setValidationError("signatureHeader", undefined);
+    setValidationError("toleranceSeconds", undefined);
+    setValidationError("nowSeconds", undefined);
+    setValidationError("timestamp", undefined);
   }
 
   return (
@@ -377,83 +350,54 @@ export default function VerifyWebhookCommand() {
         </ActionPanel>
       }
     >
-      <Form.Dropdown id="mode" title="Mode" value={mode} onChange={(value) => setMode(value as WebhookToolMode)}>
+      <Form.Dropdown id="mode" title="Mode" value={mode} onChange={handleModeChange}>
         <Form.Dropdown.Item value="verify" title="Verify X-Webhook-Signature Header" icon={Icon.Shield} />
         <Form.Dropdown.Item value="sign" title="Sign Raw Payload (Generate Header)" icon={Icon.Key} />
       </Form.Dropdown>
 
       <Form.PasswordField
-        id="secret"
         title="Webhook Secret"
-        defaultValue={preferences.webhookSecret ?? ""}
         placeholder="whsec_..."
-        error={secretError}
-        onChange={() => {
-          if (secretError) setSecretError(undefined);
-        }}
         info="Processed strictly in memory with Node.js crypto. Never persisted or sent over the network."
+        {...itemProps.secret}
       />
 
       {mode === "verify" ? (
         <>
           <Form.TextField
-            id="signatureHeader"
             title={PAYMOS_WEBHOOK_SIGNATURE_HEADER}
             placeholder="t=1700000000,v1=<64-hex>[,v1=<64-hex>]"
-            error={headerError}
-            onChange={() => {
-              if (headerError) setHeaderError(undefined);
-            }}
             info="Supports dual-v1 secret rotation headers and rejects duplicate t= timestamps."
+            {...itemProps.signatureHeader}
           />
+          <Form.TextField title="Replay Window (Seconds)" placeholder="300" {...itemProps.toleranceSeconds} />
           <Form.TextField
-            id="toleranceSeconds"
-            title="Replay Window (Seconds)"
-            defaultValue={String(DEFAULT_WEBHOOK_TOLERANCE_SECONDS)}
-            error={toleranceError}
-            onChange={() => {
-              if (toleranceError) setToleranceError(undefined);
-            }}
-          />
-          <Form.TextField
-            id="nowSeconds"
             title="Reference Unix Time (Optional)"
-            placeholder="Leave blank for current UTC time"
-            error={timestampError}
-            onChange={() => {
-              if (timestampError) setTimestampError(undefined);
-            }}
+            placeholder="1700000000 (leave blank for current UTC time)"
             info="Optional override in Unix seconds when replaying archived fixtures."
+            {...itemProps.nowSeconds}
           />
         </>
       ) : (
         <>
           <Form.TextField
-            id="timestamp"
             title="Unix Timestamp (Optional)"
-            placeholder="Leave blank for current UTC time"
-            error={timestampError}
-            onChange={() => {
-              if (timestampError) setTimestampError(undefined);
-            }}
+            placeholder="1700000000 (leave blank for current UTC time)"
+            {...itemProps.timestamp}
           />
           <Form.PasswordField
-            id="secondarySecret"
             title="Secondary Secret (Optional)"
             placeholder="whsec_... (adds a second v1= for rotation testing)"
+            {...itemProps.secondarySecret}
           />
         </>
       )}
 
       <Form.TextArea
-        id="rawBody"
         title="Raw Payload Body"
         placeholder='{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}'
-        error={bodyError}
-        onChange={() => {
-          if (bodyError) setBodyError(undefined);
-        }}
         info="Exact UTF-8 payload string. Do not pretty-print or re-serialize before verifying."
+        {...itemProps.rawBody}
       />
 
       <Form.Description

@@ -1,6 +1,6 @@
 # Paymos for Raycast
 
-Create and inspect [Paymos](https://paymos.io) crypto payment invoices and verify canonical HMAC-SHA256 webhooks directly from Raycast.
+Create and inspect crypto invoices with a [Paymos](https://paymos.io) account and Payment API key, or verify canonical HMAC-SHA256 webhooks offline directly from Raycast.
 
 ## Features
 
@@ -18,9 +18,9 @@ Create and inspect [Paymos](https://paymos.io) crypto payment invoices and verif
 
 ## Setup
 
-**Verify Webhook Signature** works 100% offline with zero API credentials configured. To use **Create Invoice** and **List Invoices**:
+**Verify Webhook Signature** works 100% offline with no Paymos account or API credentials required. **Create Invoice** and **List Invoices** require a Paymos account and Payment API credentials:
 
-1. Create a Payment API key (`pk_test_*` for Sandbox or `pk_live_*` for Production) and copy your API secret and prefixed Project ID (`prj_...`) from your Paymos dashboard.
+1. Sign in to your [Paymos](https://paymos.io) account, create a Payment API key (`pk_test_*` for Sandbox or `pk_live_*` for Production), and copy your API secret and prefixed Project ID (`prj_...`) from your Paymos dashboard.
 2. Open **Paymos** preferences in Raycast and fill in:
    - **Payment API Key**: `pk_test_...` or `pk_live_...`
    - **Payment API Secret**: paired HMAC-SHA256 signing secret
@@ -44,4 +44,4 @@ Create and inspect [Paymos](https://paymos.io) crypto payment invoices and verif
 
 ## License
 
-MIT — Copyright (c) 2026 Paymos Labs. See [LICENSE](LICENSE).
+MIT — Copyright (c) 2026 Paymos Labs.

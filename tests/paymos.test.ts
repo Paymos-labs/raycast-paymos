@@ -17,6 +17,8 @@ import {
   buildStringToSign,
   buildWebhookSignatureHeader,
   detectKeyInfo,
+  formatUnixTimestamp,
+  formatUnixTimestampIso,
   isAcceptedCryptoAsset,
   isCancellableInvoiceStatus,
   isValidDecimalAmount,
@@ -219,7 +221,15 @@ describe("Webhook verification, secret rotation, and replay protection", () => {
     expect(emptySecret.valid).toBe(false);
     if (!emptySecret.valid) expect(emptySecret.reason).toBe("empty_secret");
 
-    for (const malformed of ["", `t=${now}`, `v1=${sig}`, `t=${now},t=${now},v1=${sig}`, `t=notanumber,v1=${sig}`]) {
+    for (const malformed of [
+      "",
+      `t=${now}`,
+      `v1=${sig}`,
+      `t=${now},t=${now},v1=${sig}`,
+      `t=${now},t=bogus,v1=${sig}`,
+      `t=${now},t=,v1=${sig}`,
+      `t=notanumber,v1=${sig}`,
+    ]) {
       const result = verifyWebhookSignature({
         secret: currentSecret,
         signatureHeader: malformed,
@@ -230,6 +240,20 @@ describe("Webhook verification, secret rotation, and replay protection", () => {
       if (!result.valid) {
         expect(result.reason).toBe("malformed_header");
         expect(result.message).not.toContain(currentSecret);
+      }
+    }
+
+    for (const badNow of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      const invalidNow = verifyWebhookSignature({
+        secret: currentSecret,
+        signatureHeader: `t=${now},v1=${sig}`,
+        rawBody,
+        nowSeconds: badNow,
+      });
+      expect(invalidNow.valid).toBe(false);
+      if (!invalidNow.valid) {
+        expect(invalidNow.reason).toBe("invalid_timestamp");
+        expect(invalidNow.message).not.toContain(currentSecret);
       }
     }
 
@@ -244,6 +268,34 @@ describe("Webhook verification, secret rotation, and replay protection", () => {
       expect(tampered.reason).toBe("signature_mismatch");
       expect(tampered.message).not.toContain(currentSecret);
     }
+  });
+
+  it("handles huge safe-integer timestamps without throwing during Date formatting", () => {
+    const hugeTs = Number.MAX_SAFE_INTEGER; // 9007199254740991
+    const result = verifyWebhookSignature({
+      secret: currentSecret,
+      signatureHeader: `t=${hugeTs},v1=aa`,
+      rawBody,
+      nowSeconds: now,
+    });
+    expect(result.valid).toBe(false);
+    if (!result.valid) {
+      expect(result.reason).toBe("timestamp_skew");
+      expect(result.timestamp).toBe(hugeTs);
+      expect(formatUnixTimestampIso(result.timestamp!)).toBeNull();
+      expect(formatUnixTimestamp(result.timestamp!)).toBe(String(hugeTs));
+    }
+
+    expect(formatUnixTimestampIso(0)).toBe("1970-01-01T00:00:00.000Z");
+    expect(formatUnixTimestampIso(1_700_000_000)).toBe("2023-11-14T22:13:20.000Z");
+    expect(formatUnixTimestamp(1_700_000_000)).toBe("1700000000 (2023-11-14T22:13:20.000Z)");
+    expect(formatUnixTimestampIso(253_402_300_799)).toBe("9999-12-31T23:59:59.000Z");
+    expect(formatUnixTimestampIso(253_402_300_800)).toBeNull();
+    expect(formatUnixTimestampIso(1_700_000_000_000)).toBeNull();
+    expect(formatUnixTimestampIso(-1)).toBeNull();
+    expect(formatUnixTimestampIso(-Number.MAX_SAFE_INTEGER)).toBeNull();
+    expect(formatUnixTimestampIso(Number.NaN)).toBeNull();
+    expect(formatUnixTimestampIso(Number.POSITIVE_INFINITY)).toBeNull();
   });
 });
 
@@ -539,6 +591,40 @@ describe("PaymosClient HTTP requests", () => {
     ).rejects.toBeInstanceOf(PaymosApiError);
     expect(postAttempts).toBe(1);
   });
+
+  it("propagates external AbortSignal as AbortError without retrying", async () => {
+    let attempts = 0;
+    const controller = new AbortController();
+    const client = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      retry: { maxRetries: 2, baseDelayMs: 50 },
+      fetch: async (_input, init) => {
+        attempts += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        });
+      },
+    });
+
+    const pending = client.listInvoices({ limit: 25 }, { signal: controller.signal });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(attempts).toBe(1);
+
+    // Pre-aborted signal rejects immediately without calling fetch
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(client.getInvoice("inv_1", { signal: preAborted.signal })).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(attempts).toBe(1);
+  });
 });
 
 describe("Product facts, helpers, and Raycast Store manifest validation", () => {
@@ -583,23 +669,37 @@ describe("Product facts, helpers, and Raycast Store manifest validation", () => 
       author: string;
       categories: string[];
       license: string;
-      commands: Array<{ name: string; mode: string }>;
+      dependencies: Record<string, string>;
+      commands: Array<{ name: string; subtitle?: string; mode: string }>;
       preferences: Array<{ name: string; type: string; required: boolean }>;
     };
 
     expect(pkg.name).toBe("paymos");
     expect(pkg.title).toBe("Paymos");
+    expect(pkg.description).toBe(
+      "Create and inspect crypto invoices with a Paymos account and API key, or verify webhook signatures offline.",
+    );
     expect(pkg.icon).toBe("command-icon.png");
     expect(pkg.author).toBe("paymos");
     expect(pkg.categories).toEqual(["Finance", "Developer Tools"]);
     expect(pkg.license).toBe("MIT");
-    expect(pkg.commands.map((c) => c.name)).toEqual(["create-invoice", "list-invoices", "verify-webhook"]);
+    expect(pkg.dependencies["@raycast/utils"]).toBeTruthy();
+    expect(pkg.commands.map((c) => ({ name: c.name, subtitle: c.subtitle }))).toEqual([
+      { name: "create-invoice", subtitle: "Paymos" },
+      { name: "list-invoices", subtitle: "Paymos" },
+      { name: "verify-webhook", subtitle: "Paymos" },
+    ]);
     expect(pkg.preferences.map((p) => ({ name: p.name, type: p.type, required: p.required }))).toEqual([
       { name: "apiKey", type: "password", required: false },
       { name: "apiSecret", type: "password", required: false },
       { name: "projectId", type: "textfield", required: false },
       { name: "webhookSecret", type: "password", required: false },
     ]);
+
+    const tsconfig = JSON.parse(readFileSync(join(PACKAGE_ROOT, "tsconfig.json"), "utf8")) as {
+      include: string[];
+    };
+    expect(tsconfig.include).toEqual(["src/**/*", "raycast-env.d.ts"]);
 
     // Raycast Store requires exact 512x512 PNG in assets/command-icon.png
     const iconBytes = readFileSync(join(PACKAGE_ROOT, "assets", pkg.icon));
