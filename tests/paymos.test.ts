@@ -13,10 +13,12 @@ import {
   PaymosApiError,
   PaymosClient,
   PaymosConfigurationError,
+  PaymosError,
   buildQuery,
   buildStringToSign,
   buildWebhookSignatureHeader,
   detectKeyInfo,
+  encodePathSegment,
   formatUnixTimestamp,
   formatUnixTimestampIso,
   isAcceptedCryptoAsset,
@@ -507,6 +509,85 @@ describe("PaymosClient HTTP requests", () => {
     } satisfies Partial<PaymosApiError>);
   });
 
+  it("enforces canonical rust-sdk baseUrl origin validation (R10-A5-06)", async () => {
+    const validUrls: Array<[string, string]> = [
+      ["https://api.paymos.io", "https://api.paymos.io"],
+      ["https://api.paymos.io/", "https://api.paymos.io"],
+      ["https://sandbox.paymos.io:8443/", "https://sandbox.paymos.io:8443"],
+      ["http://localhost:8080", "http://localhost:8080"],
+      ["http://localhost:8080/", "http://localhost:8080"],
+      ["http://127.0.0.1:8080", "http://127.0.0.1:8080"],
+      ["http://127.0.0.1:8080/", "http://127.0.0.1:8080"],
+      ["http://[::1]:8080", "http://[::1]:8080"],
+      ["http://[::1]:8080/", "http://[::1]:8080"],
+    ];
+
+    for (const [input, expectedBase] of validUrls) {
+      let requestedUrl = "";
+      const client = new PaymosClient({
+        apiKey: "pk_test_key",
+        apiSecret: "sk_test_secret",
+        baseUrl: input,
+        retry: false,
+        fetch: async (target) => {
+          requestedUrl = typeof target === "string" ? target : target.toString();
+          return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+        },
+      });
+      await client.listInvoices();
+      expect(requestedUrl).toBe(`${expectedBase}/v1/invoices`);
+    }
+
+    const invalidUrls = [
+      "",
+      "   ",
+      "http://api.paymos.io",
+      "http://example.com:8080",
+      "ftp://api.paymos.io",
+      "https://",
+      "https://:443",
+      "https://api.paymos.io:",
+      "https:api.paymos.io",
+      "https://api.paymos.io/v1",
+      "https://api.paymos.io/proxy",
+      "https://api.paymos.io//",
+      "https://api.paymos.io///",
+      "http://127.0.0.1:8080/v1",
+      "http://127.0.0.1:8080///",
+      "https://api.paymos.io/.",
+      "https://api.paymos.io/a/..",
+      "https://api.paymos.io?foo=bar",
+      "https://api.paymos.io/?foo=bar",
+      "https://api.paymos.io?",
+      "https://api.paymos.io#frag",
+      "https://api.paymos.io/#frag",
+      "https://api.paymos.io#",
+      "https://user:pass@api.paymos.io",
+      "https://user@api.paymos.io",
+      "https://:pass@api.paymos.io",
+      "https://@api.paymos.io",
+      "http://user:pass@127.0.0.1:8080",
+      "https://%6c%6f%63%61%6c%68%6f%73%74",
+      "http://%6c%6f%63%61%6c%68%6f%73%74:8080",
+      "https://api.paymos.io%2e",
+      "http://[::1%25eth0]:8080",
+      "https://api.paymos.io\\v1",
+      "https://api.paymos.io\r\n",
+    ];
+
+    for (const badUrl of invalidUrls) {
+      expect(
+        () =>
+          new PaymosClient({
+            apiKey: "pk_test_key",
+            apiSecret: "sk_test_secret",
+            baseUrl: badUrl,
+          }),
+        `Expected rejection for ${JSON.stringify(badUrl)}`,
+      ).toThrow(PaymosConfigurationError);
+    }
+  });
+
   it("retries idempotent GET on 503 and POST on 429, but never retries POST on 500", async () => {
     let getAttempts = 0;
     const getClient = new PaymosClient({
@@ -624,6 +705,84 @@ describe("PaymosClient HTTP requests", () => {
       name: "AbortError",
     });
     expect(attempts).toBe(1);
+  });
+
+  it('sets redirect:"manual" and fails closed on 3xx and opaqueredirect without retrying or reading body (R9-A4-04)', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      let attempts = 0;
+      let bodyRead = false;
+      const client = new PaymosClient({
+        apiKey: "pk_test_key",
+        apiSecret: "sk_test_secret",
+        retry: { maxRetries: 2, baseDelayMs: 1 },
+        fetch: async (_input, init) => {
+          attempts += 1;
+          expect(init?.redirect).toBe("manual");
+          return {
+            type: "basic",
+            status,
+            ok: false,
+            headers: new Headers({ location: "https://evil.example/steal" }),
+            body: { cancel: async () => undefined },
+            text: async () => {
+              bodyRead = true;
+              return "";
+            },
+          } as unknown as Response;
+        },
+      });
+      await expect(client.getInvoice("inv_redir")).rejects.toThrow(PaymosError);
+      expect(attempts).toBe(1);
+      expect(bodyRead).toBe(false);
+    }
+
+    let opaqueAttempts = 0;
+    let opaqueBodyRead = false;
+    const opaqueClient = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      retry: { maxRetries: 2, baseDelayMs: 1 },
+      fetch: async (_input, init) => {
+        opaqueAttempts += 1;
+        expect(init?.redirect).toBe("manual");
+        return {
+          type: "opaqueredirect",
+          status: 0,
+          ok: false,
+          headers: new Headers(),
+          body: { cancel: async () => undefined },
+          text: async () => {
+            opaqueBodyRead = true;
+            return "";
+          },
+        } as unknown as Response;
+      },
+    });
+    await expect(opaqueClient.getInvoice("inv_opaque")).rejects.toThrow(PaymosError);
+    expect(opaqueAttempts).toBe(1);
+    expect(opaqueBodyRead).toBe(false);
+  });
+
+  it('rejects "." and ".." dot-segments in resource IDs and paths while preserving encodePathSegment("a/b") === "a%2Fb" (R9-A4-05)', async () => {
+    expect(encodePathSegment("a/b")).toBe("a%2Fb");
+
+    let fetchCalls = 0;
+    const client = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    for (const dotId of [".", "..", " . ", " .. "]) {
+      expect(() => client.getInvoice(dotId)).toThrow(PaymosConfigurationError);
+      expect(() => client.cancelInvoice(dotId, "reason")).toThrow(PaymosConfigurationError);
+    }
+    await expect(client.request("GET", "/v1/invoices/..")).rejects.toThrow(PaymosConfigurationError);
+    await expect(client.request("GET", "/v1/./invoices")).rejects.toThrow(PaymosConfigurationError);
+    expect(fetchCalls).toBe(0);
   });
 });
 

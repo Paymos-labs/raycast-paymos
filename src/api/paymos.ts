@@ -606,6 +606,16 @@ export class PaymosClient {
     path: string,
     options?: { body?: unknown; query?: string; signal?: AbortSignal },
   ): Promise<T> {
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/") ||
+      /(?:^|\/)\.\.?(?:\/|$)/.test(path) ||
+      /[?#\s\u0000-\u001f\u007f]/.test(path)
+    ) {
+      throw new PaymosConfigurationError(
+        "Request path must start with '/' and must not contain dot-segments, '?', '#', whitespace, or control characters.",
+      );
+    }
     const upperMethod = method.toUpperCase();
     const query = options?.query ?? "";
     const bodyText = options?.body === undefined ? "" : JSON.stringify(options.body);
@@ -650,6 +660,7 @@ export class PaymosClient {
           method: upperMethod,
           headers,
           signal: controller.signal,
+          redirect: "manual",
         };
         if (bodyText !== "") {
           init.body = bodyText;
@@ -659,6 +670,16 @@ export class PaymosClient {
         if (externalSignal?.aborted) {
           await response.body?.cancel().catch(() => undefined);
           throw createAbortError(externalSignal);
+        }
+
+        if (
+          response.type === "opaqueredirect" ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new PaymosError(
+            `Paymos API returned unexpected HTTP redirect (${response.status || "opaque"}); redirects are disabled.`,
+          );
         }
 
         if (shouldRetry(upperMethod, response.status) && attempt < this.maxRetries) {
@@ -754,7 +775,7 @@ export class PaymosClient {
   }
 
   getInvoice(invoiceId: string, options?: RequestCallOptions): Promise<Invoice> {
-    const id = requireNonEmpty(invoiceId, "invoice_id");
+    const id = requireResourceId(invoiceId, "invoice_id");
     return this.request<Invoice>("GET", `/v1/invoices/${encodePathSegment(id)}`, { signal: options?.signal });
   }
 
@@ -772,7 +793,7 @@ export class PaymosClient {
   }
 
   cancelInvoice(invoiceId: string, reason = "Cancelled from Raycast"): Promise<Invoice> {
-    const id = requireNonEmpty(invoiceId, "invoice_id");
+    const id = requireResourceId(invoiceId, "invoice_id");
     const trimmedReason = reason.trim();
     if (trimmedReason.length === 0 || trimmedReason.length > 500) {
       throw new TypeError("Cancellation reason must contain 1 to 500 characters.");
@@ -794,12 +815,70 @@ function requireNonEmpty(value: unknown, fieldName: string): string {
   return value.trim();
 }
 
+function requireResourceId(value: unknown, fieldName: string): string {
+  const trimmed = requireNonEmpty(value, fieldName);
+  if (trimmed === "." || trimmed === "..") {
+    throw new PaymosConfigurationError(`${fieldName} must not be a "." or ".." dot-segment.`);
+  }
+  return trimmed;
+}
+
+function hasForbiddenBaseUrlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x25 || // %
+      code === 0x3f || // ?
+      code === 0x23 || // #
+      code === 0x40 || // @
+      code === 0x5c    // \
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeBaseUrl(rawUrl: string): string {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+    throw new PaymosConfigurationError("baseUrl must be a non-empty string.");
+  }
+  if (hasForbiddenBaseUrlChar(rawUrl)) {
+    throw new PaymosConfigurationError(
+      "baseUrl must contain only scheme and authority without userinfo, query, fragment, or percent-encoding.",
+    );
+  }
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    throw new PaymosConfigurationError("baseUrl must use HTTPS (HTTP is allowed only for loopback tests).");
+  }
+  const rest = rawUrl.slice(rawUrl.indexOf("://") + 3);
+  const slashIndex = rest.indexOf("/");
+  const rawAuthority = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
+  const rawPath = slashIndex === -1 ? "" : rest.slice(slashIndex);
+  if (rawAuthority === "" || rawAuthority.endsWith(":")) {
+    throw new PaymosConfigurationError("baseUrl must contain a non-empty host.");
+  }
+  if (rawPath !== "" && rawPath !== "/") {
+    throw new PaymosConfigurationError("baseUrl must contain only scheme and authority without a path.");
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     throw new PaymosConfigurationError("baseUrl must be a valid URL.");
+  }
+  if (
+    parsed.hostname === "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.pathname !== "/"
+  ) {
+    throw new PaymosConfigurationError("baseUrl must contain only scheme and authority.");
   }
   const host = parsed.hostname.toLowerCase();
   const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";

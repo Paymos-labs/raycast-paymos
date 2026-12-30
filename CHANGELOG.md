@@ -1,5 +1,11 @@
 # Paymos Changelog
 
+## [Unreleased]
+
+## [1.0.2] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## [Initial Version] - {PR_MERGE_DATE}
 
 - Added **Create Invoice** command to create hosted Paymos crypto payment invoices (`POST /v1/invoices`) and copy the checkout `payment_url` to clipboard.
