@@ -610,7 +610,11 @@ export class PaymosClient {
       typeof path !== "string" ||
       !path.startsWith("/") ||
       /(?:^|\/)\.\.?(?:\/|$)/.test(path) ||
-      /[?#\s\u0000-\u001f\u007f]/.test(path)
+      /[?#\s]/.test(path) ||
+      Array.from(path).some((ch) => {
+        const code = ch.charCodeAt(0);
+        return code <= 0x1f || code === 0x7f;
+      })
     ) {
       throw new PaymosConfigurationError(
         "Request path must start with '/' and must not contain dot-segments, '?', '#', whitespace, or control characters.",
@@ -672,10 +676,7 @@ export class PaymosClient {
           throw createAbortError(externalSignal);
         }
 
-        if (
-          response.type === "opaqueredirect" ||
-          (response.status >= 300 && response.status < 400)
-        ) {
+        if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
           await response.body?.cancel().catch(() => undefined);
           throw new PaymosError(
             `Paymos API returned unexpected HTTP redirect (${response.status || "opaque"}); redirects are disabled.`,
@@ -833,7 +834,7 @@ function hasForbiddenBaseUrlChar(value: string): boolean {
       code === 0x3f || // ?
       code === 0x23 || // #
       code === 0x40 || // @
-      code === 0x5c    // \
+      code === 0x5c // \
     ) {
       return true;
     }
